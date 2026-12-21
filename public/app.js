@@ -206,7 +206,9 @@ async function loadToday() {
 function fillCarSelect() {
   const sel = $('#hCar');
   const cur = sel.value;
-  const opts = state.vehicles.map((v) => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('');
+  const list = state.vehicles.map((v) => [v.id, v.name]);
+  for (const c of archiveData?.cars || []) if (!list.some(([id]) => id === c.id)) list.push([c.id, `${c.name} (archive)`]);
+  const opts = list.map(([id, name]) => `<option value="${esc(id)}">${esc(name)}</option>`).join('');
   if (sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; if (cur) sel.value = cur; }
   if (!$('#hDate').value) setDate(state.config.today, false);
 }
@@ -234,6 +236,7 @@ async function loadHistory() {
         <div class="stat"><b>${dur(h.engine.engineOnSec)}</b>Engine on</div>
         <div class="stat"><b>${h.engine.events.filter((e) => e.kind === 'engine_off').length}</b>Times turned off</div>
         <div class="stat"><b>${h.engine.idle.length}</b>Idle periods</div></div>` : (h.ignitionSource ? `<p class="muted">Engine on/off: ${esc(h.ignitionSource)}.</p>` : ''))
+      + (h.archived ? `<p class="muted">From this dashboard's archive (copied ${esc(fmtTime(h.archived))}).</p>` : '')
       + (h.source === 'local' ? `<div class="err">Provider didn't answer (${esc(h.error)}). Showing positions saved by this dashboard.</div>` : '')
       + (!track.length ? '<p class="muted">No movement recorded on this day.</p>' : '');
     if (track.length) {
@@ -411,11 +414,87 @@ async function loadAlerts() {
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch { /* ignore */ } }
 
+// ---------- archive ----------
+let archiveData = null;
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const niceDate = (d) => { const [y, m, dd] = d.split('-').map(Number); return `${new Date(Date.UTC(y, m - 1, dd)).toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' })} ${MON[m - 1]} ${dd}`; };
+const mb = (b) => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} KB`);
+async function loadArchive() {
+  try { archiveData = await api('api/archive'); } catch (e) { $('#archive').innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
+  fillCarSelect();
+  if (!$('#tab-archive').hidden) renderArchive();
+}
+function renderArchive() {
+  const a = archiveData; if (!a) return;
+  const st = a.status || {};
+  let html = '';
+  if (!a.plates.length) html += '<p class="muted">No car is set to be archived (ARCHIVE_PLATES).</p>';
+  if (a.plates.length && !a.liveMatches.length) {
+    html += `<div class="err">No car named or plated ${esc(a.plates.join(', '))} was found on the connected GPS accounts${state.vehicles.length ? ` (found: ${esc(state.vehicles.map((v) => v.name).join(', '))})` : ''}. ${a.cars.length ? 'What was already copied is still kept below.' : ''}</div>`;
+  }
+  for (const c of a.cars) {
+    const pct = Math.min(100, Math.round((c.saved / a.totalDays) * 100));
+    const copying = st.current?.vehicle === c.id;
+    const km = c.days.reduce((s, d) => s + (d.km || 0), 0);
+    html += `<div class="arch">
+      <div class="row"><div><h3>${esc(c.name)}</h3><div class="plate">${esc(c.plate && c.plate !== c.name ? c.plate + ' · ' : '')}${esc(c.source)}</div></div>
+        <span class="pill ${c.saved >= a.totalDays ? 'moving' : 'idle'}">${c.saved >= a.totalDays ? 'Up to date' : 'Copying'}</span></div>
+      <div class="prog"><i style="width:${pct}%"></i></div>
+      <div class="muted">${c.saved} of ${a.totalDays} days copied (${esc(niceDate(a.fromDate))}, ${a.fromDate.slice(0, 4)} to today) · ${c.withData} days with GPS data · ${mb(c.bytes)} stored${copying ? ` · now copying ${esc(niceDate(st.current.date))}` : ''}</div>
+      ${c.firstDataDate && c.firstDataDate > a.fromDate ? `<div class="muted">The provider has no GPS points before ${esc(niceDate(c.firstDataDate))}, ${c.firstDataDate.slice(0, 4)}.</div>` : ''}
+      ${st.lastError ? `<div class="err">Last problem: ${esc(st.lastError)}</div>` : ''}
+      <div class="summary">
+        <div class="stat"><b>${Math.round(km).toLocaleString()} km</b>Total distance</div>
+        <div class="stat"><b>${dur(c.days.reduce((s, d) => s + (d.drivingSec || 0), 0))}</b>Total driving</div>
+        <div class="stat"><b>${Math.max(0, ...c.days.map((d) => d.topSpeed || 0))} km/h</b>Top speed</div>
+      </div>
+      <div class="dl"><a href="api/archive/export?id=${encodeURIComponent(c.id)}&format=csv">⬇ All GPS points (CSV)</a><a href="api/archive/export?id=${encodeURIComponent(c.id)}&format=json">⬇ Full backup (JSON)</a></div>
+      ${c.snapshot ? `<details class="more"><summary>Last saved dashboard view (${esc(fmtTime(c.updatedAt))})</summary>${snapshotHtml(c.snapshot)}</details>` : ''}
+      ${monthsHtml(c)}
+    </div>`;
+  }
+  $('#archive').innerHTML = html || '<p class="muted">Nothing copied yet. The first days appear here within a minute.</p>';
+  document.querySelectorAll('.aday').forEach((el) => el.addEventListener('click', () => openArchivedDay(el.dataset.id, el.dataset.date)));
+}
+function snapshotHtml(v) {
+  const s = v.sensors || {};
+  const pv = s.powerV ?? v.carVoltage;
+  return `<div class="stats">
+    <div class="stat"><b>${Math.round(v.speed || 0)} km/h</b>Speed</div>
+    <div class="stat"><b>${s.ignition == null ? '—' : s.ignition ? 'On' : 'Off'}</b>Engine</div>
+    <div class="stat"><b>${pv != null ? pv + ' V' : '—'}</b>Car battery</div>
+    <div class="stat"><b>${esc(fmtTime(v.trackerTime))}</b>Last GPS fix</div>
+    <div class="stat"><b>${v.lat?.toFixed(5)}, ${v.lng?.toFixed(5)}</b>Position</div>
+  </div>${v.address ? `<div class="addr">${esc(v.address)}</div>` : ''}${detailsHtml({ ...v, id: 'snap:' + v.id }).replace(/^<details[^>]*><summary>[^<]*<\/summary>/, '').replace(/<\/details>$/, '')}`;
+}
+function monthsHtml(c) {
+  const by = new Map();
+  for (const d of c.days) { const k = d.date.slice(0, 7); if (!by.has(k)) by.set(k, []); by.get(k).push(d); }
+  return [...by].reverse().map(([k, days], i) => {
+    const [y, m] = k.split('-').map(Number);
+    const last = days.at(-1).date;
+    const km = days.reduce((s, d) => s + (d.km || 0), 0);
+    return `<details class="month" ${i === 0 ? 'open' : ''}><summary><b>${MONTHS[m - 1]} ${y}</b> <span class="muted">${Math.round(km).toLocaleString()} km · ${days.filter((d) => d.km > 0.5).length} days driven · ${dur(days.reduce((s, d) => s + (d.drivingSec || 0), 0))}</span></summary>
+      <div class="dl"><a href="api/archive/export?id=${encodeURIComponent(c.id)}&from=${k}-01&to=${last}&format=csv">⬇ CSV</a><a href="api/archive/export?id=${encodeURIComponent(c.id)}&from=${k}-01&to=${last}&format=json">⬇ JSON</a></div>
+      <table class="days"><thead><tr><th>Day</th><th>km</th><th>Driving</th><th>Top</th></tr></thead><tbody>
+      ${days.slice().reverse().map((d) => `<tr class="aday" data-id="${esc(c.id)}" data-date="${d.date}" title="${d.points} GPS points${d.complete ? '' : ' · will be refreshed'}">
+        <td>${esc(niceDate(d.date))}${d.complete ? '' : ' <span class="tag idle">today</span>'}</td><td>${d.points ? (d.km || 0).toFixed(1) : '<span class="muted">no data</span>'}</td><td>${d.points ? dur(d.drivingSec) : ''}</td><td>${d.points ? (d.topSpeed || 0) + ' km/h' : ''}</td></tr>`).join('')}
+      </tbody></table></details>`;
+  }).join('');
+}
+function openArchivedDay(id, date) {
+  fillCarSelect();
+  $('#hCar').value = id;
+  document.querySelector('.tab[data-tab="history"]').click();
+  setDate(date);
+}
+
 // ---------- tabs ----------
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('active', x === t));
-  ['cars', 'history', 'alerts'].forEach((n) => { $(`#tab-${n}`).hidden = n !== t.dataset.tab; });
+  ['cars', 'history', 'archive', 'alerts'].forEach((n) => { $(`#tab-${n}`).hidden = n !== t.dataset.tab; });
   if (t.dataset.tab !== 'history') { histLayer.clearLayers(); stopPlay(); }
+  if (t.dataset.tab === 'archive') { renderArchive(); loadArchive(); }
   if (t.dataset.tab === 'alerts') { localStorageSet('alertsSeen', Date.now()); $('#alertCount').hidden = true; }
 }));
 
@@ -423,4 +502,6 @@ refresh().then(loadToday);
 loadAlerts();
 setInterval(refresh, 15000);
 setInterval(loadAlerts, 60000);
+loadArchive();
+setInterval(loadArchive, 30000);
 setInterval(loadToday, 10 * 60000);

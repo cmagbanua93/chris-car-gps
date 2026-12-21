@@ -3,11 +3,13 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { GpsServerClient } from './lib/gpsserver.js';
 import { DemoSource } from './lib/demo.js';
 import { openStore } from './lib/store.js';
 import { AlertEngine } from './lib/alerts.js';
+import { openArchive, Archiver } from './lib/archive.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const env = process.env;
@@ -33,6 +35,10 @@ const cfg = {
   password: env.DASHBOARD_PASSWORD || '',
   telegramToken: env.TELEGRAM_BOT_TOKEN || '',
   telegramChat: env.TELEGRAM_CHAT_ID || '',
+  // Cars whose provider history is copied into this dashboard for good, and from which date.
+  archivePlates: (env.ARCHIVE_PLATES ?? 'GBE 3270').split(/[;,]/).map((x) => x.trim()).filter(Boolean),
+  archiveFrom: /^\d{4}-\d\d-\d\d$/.test(env.ARCHIVE_FROM || '') ? env.ARCHIVE_FROM : '2026-09-01',
+  archiveGapSeconds: Math.max(10, num(env.ARCHIVE_GAP_SECONDS, 20)),
 };
 
 function parseZones(s) {
@@ -74,6 +80,7 @@ if (!demo && !cfg.password) {
 }
 
 const store = openStore(path.join(cfg.dataDir, 'dashboard.db'));
+const archive = openArchive(path.join(cfg.dataDir, 'archive.db'));
 const vehicles = new Map(); // id -> latest normalised vehicle
 const sourceState = new Map(); // source id -> { ok, error, lastPoll }
 
@@ -145,6 +152,10 @@ async function pollSource(src) {
   const st = sourceState.get(src.id) || {};
   try {
     const list = await src.live();
+    if (!st.listed) {
+      st.listed = true;
+      log.info(`[${src.id}] cars on this account: ${list.map((v) => `${v.name}${v.plate && v.plate !== v.name ? ' (' + v.plate + ')' : ''}`).join(', ') || 'none'}`);
+    }
     for (const v of list) {
       primeEngine(src, v);
       trackEngine(v);
@@ -172,6 +183,17 @@ function schedule(src, i) {
   setTimeout(run, i * 2000);
 }
 sources.forEach(schedule);
+
+const archiver = new Archiver({
+  archive, plates: cfg.archivePlates, fromDate: cfg.archiveFrom, tzOffset: cfg.tzOffset, todayStr, log,
+  gapSeconds: cfg.archiveGapSeconds,
+  getVehicles: () => [...vehicles.values()],
+  sourceOf: (id) => sources.find((s) => s.id === id.split(':')[0]),
+});
+if (cfg.archivePlates.length) {
+  log.info(`Archive: copying history of ${cfg.archivePlates.join(', ')} from ${cfg.archiveFrom}`);
+  archiver.start();
+}
 setInterval(() => store.prune(cfg.keepDays), 6 * 3600000);
 
 // History cache, so repeated views don't reload multi-MB responses from the providers.
@@ -179,6 +201,8 @@ const histCache = new Map();
 async function getHistory(id, dateStr) {
   const [srcId, imei] = id.split(':');
   const src = sources.find((s) => s.id === srcId);
+  const saved = archive.getDay(id, dateStr);
+  if (saved && (saved.complete || !src)) return fromArchive(src, imei, saved);
   if (!src) throw new Error('unknown vehicle');
   const from = new Date(`${dateStr}T00:00:00${cfg.tzOffset}`);
   const to = new Date(from.getTime() + 86400000 - 1000);
@@ -191,6 +215,49 @@ async function getHistory(id, dateStr) {
   histCache.set(key, { at: Date.now(), data });
   if (histCache.size > 200) histCache.delete(histCache.keys().next().value);
   return data;
+}
+
+// A day from the archive, shown exactly like a provider answer.
+function fromArchive(src, imei, saved) {
+  if (saved.kind === 'built') return { ...saved.data, archived: saved.fetchedAt };
+  const builder = src?.buildHistory ? src : new GpsServerClient({ id: 'x', name: 'archive', baseUrl: 'http://x', tzOffset: cfg.tzOffset });
+  return { ...builder.buildHistory(imei, saved.data, { idleMinSec: cfg.idleMinSeconds }), archived: saved.fetchedAt };
+}
+
+const pad2 = (n) => String(n).padStart(2, '0');
+function localStamp(ms) {
+  const d = new Date(ms + offsetMs());
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+}
+const csvCell = (v) => (/[",\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? ''));
+
+// Streams every archived GPS point of one car between two dates as CSV.
+function exportCsv(res, id, from, to, name) {
+  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store' });
+  res.write('\ufefftime,latitude,longitude,altitude_m,heading_deg,speed_kmh,engine,tracker_readings\n');
+  for (const day of archive.range(id, from, to)) {
+    if (day.kind === 'raw') {
+      for (const p of day.data.route || []) res.write([p[0], p[1], p[2], p[3], p[4], p[5], '', JSON.stringify(p[6] || {})].map(csvCell).join(',') + '\n');
+    } else {
+      for (const p of day.data.route || []) res.write([localStamp(p[0]), p[1], p[2], '', '', p[3], p[4] == null ? '' : p[4] ? 'on' : 'off', ''].map(csvCell).join(',') + '\n');
+    }
+  }
+  res.end();
+}
+
+// Full backup: every archived day of one car exactly as the provider sent it (stops, drives, events, readings), gzipped JSON.
+function exportJson(res, id, from, to, name) {
+  res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Disposition': `attachment; filename="${name}"`, 'Cache-Control': 'no-store' });
+  const gz = zlib.createGzip();
+  gz.pipe(res);
+  const car = archive.car(id);
+  gz.write(`{"car":${JSON.stringify({ name: car?.name, plate: car?.plate, imei: car?.imei, provider: car?.source, settings: car?.meta, lastLiveView: car?.snapshot })},"days":{`);
+  let first = true;
+  for (const day of archive.range(id, from, to)) {
+    gz.write(`${first ? '' : ','}${JSON.stringify(day.date)}:${JSON.stringify(day.data)}`);
+    first = false;
+  }
+  gz.end('}}');
 }
 
 function todayStr() {
@@ -252,6 +319,18 @@ const server = http.createServer(async (req, res) => {
         if (!rows.length) throw e;
         return send(res, 200, { source: 'local', error: e.message, route: rows.map((r) => [r.t, r.lat, r.lng, r.speed]), stops: [], summary: null });
       }
+    }
+    if (url.pathname === '/api/archive') return send(res, 200, archiver.summary());
+    if (url.pathname === '/api/archive/export') {
+      const id = url.searchParams.get('id') || '';
+      const car = archive.car(id);
+      if (!car) return send(res, 404, { error: 'not archived' });
+      const from = url.searchParams.get('from') || '0000-00-00';
+      const to = url.searchParams.get('to') || '9999-99-99';
+      const fmt = url.searchParams.get('format') === 'json' ? 'json' : 'csv';
+      const span = from === '0000-00-00' ? 'all' : from === to ? from : `${from}_to_${to}`;
+      const name = `${(car.plate || car.name).replace(/[^A-Za-z0-9-]+/g, '_')}_${span}.${fmt === 'json' ? 'json.gz' : 'csv'}`;
+      return fmt === 'json' ? exportJson(res, id, from, to, name) : exportCsv(res, id, from, to, name);
     }
     if (url.pathname === '/api/today') {
       const date = todayStr();

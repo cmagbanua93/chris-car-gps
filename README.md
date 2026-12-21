@@ -29,3 +29,12 @@ Health check path: `/healthz`.
 
 ## Adding the third car
 If it's another GPS-Server.net site, add `SOURCE_3_*` variables. Any other system needs a small adapter in `lib/` with the same `live()` and `history()` methods.
+
+## Archive
+
+The Archive tab keeps a permanent copy of the provider's history for the cars in `ARCHIVE_PLATES`
+(default `GBE 3270`), from `ARCHIVE_FROM` (default `2026-09-01`) to today. Each day is downloaded once,
+oldest first, one day every `ARCHIVE_GAP_SECONDS` (20 s), complete with every tracker reading, stops, drives and
+events, and stored gzipped in `archive.db` on the `/data` volume. Today is refreshed hourly. Finished days in
+History are then shown from the archive, so they survive even if the provider deletes old data.
+Downloads: all GPS points as CSV, or a full JSON backup, per month or for everything.

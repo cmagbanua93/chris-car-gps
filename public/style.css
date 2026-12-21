@@ -30,9 +30,9 @@ button, input, select { font: inherit; color: inherit; }
 .panel { padding: 12px; }
 .car { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; cursor: pointer; }
 .car:hover, .car.sel { border-color: var(--accent); }
-.car .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.car .row, .arch .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .car h3 { margin: 0; font-size: 15px; }
-.car .plate { color: var(--muted); font-size: 12px; }
+.car .plate, .arch .plate { color: var(--muted); font-size: 12px; }
 .pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; color: #fff; text-transform: capitalize; }
 .pill.moving { background: var(--moving); } .pill.idle { background: var(--idle); } .pill.stopped, .pill.parked { background: var(--stopped); } .pill.offline { background: var(--offline); }
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
@@ -114,3 +114,18 @@ details.more a { color: var(--accent); }
 .cal-grid button:disabled { color: var(--line); cursor: default; }
 .cal-quick { display: flex; gap: 6px; margin-top: 8px; }
 .cal-quick button { flex: 1; border: 1px solid var(--line); background: var(--bg); border-radius: 8px; padding: 5px; font-size: 12px; cursor: pointer; }
+
+/* archive */
+.arch { border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+.arch h3 { margin: 0; font-size: 15px; }
+.prog { height: 6px; border-radius: 99px; background: var(--line); margin: 10px 0 6px; overflow: hidden; }
+.prog i { display: block; height: 100%; background: var(--accent); }
+.dl { display: flex; gap: 12px; flex-wrap: wrap; margin: 8px 0; font-size: 13px; }
+.dl a { color: var(--accent); text-decoration: none; }
+.month { border-top: 1px solid var(--line); padding: 8px 0; }
+.month summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+table.days { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+table.days th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11px; padding: 4px; }
+table.days td { padding: 5px 4px; border-top: 1px solid var(--line); }
+table.days tr.aday { cursor: pointer; }
+table.days tr.aday:hover td { background: var(--bg); }
